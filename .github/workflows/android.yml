@@ -1,0 +1,133 @@
+name: Build RengerNFCpatrol Android (APK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "lib/**"
+      - "pubspec.yaml"
+      - "android_icon/**"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Przygotuj projekt Android i uprawnienia NFC
+        shell: bash
+        run: |
+          flutter create --platforms=android --org pl.renger --project-name renger_nfcpatrol .
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          permissions = """
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.NFC"/>
+              <uses-feature android:name="android.hardware.nfc" android:required="false"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+          """
+          if "android.permission.NFC" not in s:
+              s = s.replace("<application", permissions + chr(10) + "    <application", 1)
+          s = s.replace('android:label="renger_nfcpatrol"', 'android:label="RengerNFCpatrol"')
+          if "android.permission.ACCESS_NETWORK_STATE" not in s:
+              s = s.replace("<application", '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>' + chr(10) + "    <application", 1)
+          # Tryb ekranu głównego (launcher): po instalacji telefon pozwala ustawić RengerNFCpatrol jako ekran startowy.
+          home = '''
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.HOME"/>
+                      <category android:name="android.intent.category.DEFAULT"/>
+                  </intent-filter>'''
+          if "android.intent.category.HOME" not in s:
+              i = s.index("</intent-filter>") + len("</intent-filter>")
+              s = s[:i] + home + s[i:]
+          # Android 11+: aplikacja musi zadeklarować, które systemowe aplikacje chce otwierać z paska telefonu.
+          zapytania = '''
+              <intent><action android:name="android.intent.action.DIAL"/></intent>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.APP_MESSAGING"/></intent>
+              <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="sms"/></intent>
+              <intent><action android:name="android.intent.action.SENDTO"/><data android:scheme="smsto"/></intent>
+              <intent><action android:name="android.media.action.STILL_IMAGE_CAMERA"/></intent>
+              <intent><action android:name="android.media.action.IMAGE_CAPTURE"/></intent>
+              <intent><action android:name="android.settings.SETTINGS"/></intent>
+              <intent><action android:name="android.settings.DATA_ROAMING_SETTINGS"/></intent>
+              <intent><action android:name="android.settings.WIRELESS_SETTINGS"/></intent>'''
+          if "APP_MESSAGING" not in s:
+              if "<queries>" in s:
+                  s = s.replace("<queries>", "<queries>" + zapytania, 1)
+              else:
+                  s = s.replace("</manifest>", "    <queries>" + zapytania + chr(10) + "    </queries>" + chr(10) + "</manifest>", 1)
+          p.write_text(s)
+          print("Dodano uprawnienia, tryb ekranu głównego i pasek telefonu.")
+          PY
+          # Własna ikona aplikacji (zamiast domyślnego logo Fluttera).
+          cp -r android_icon/. android/app/src/main/res/
+          # ML Kit OCR references optional language modules not bundled by the plugin.
+          mkdir -p android/app
+          printf '%s\n' '-dontwarn com.google.mlkit.vision.text.**' > android/app/proguard-rules.pro
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          candidates = [Path("android/app/build.gradle.kts"), Path("android/app/build.gradle")]
+          gradle = next((p for p in candidates if p.exists()), None)
+          if gradle is None:
+              raise SystemExit("Nie znaleziono pliku Gradle aplikacji Android.")
+          s = gradle.read_text()
+          if "proguard-rules.pro" not in s:
+              if gradle.suffix == ".kts":
+                  needles = ['getByName("release") {', 'release {']
+                  line = '            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")'
+              else:
+                  needles = ["release {"]
+                  line = "            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'"
+              for needle in needles:
+                  if needle in s:
+                      s = s.replace(needle, needle + "\n" + line, 1)
+                      break
+              else:
+                  raise SystemExit("Nie udało się dodać reguł ProGuard do buildTypes.release.")
+              gradle.write_text(s)
+          print("Dodano regułę R8 dla opcjonalnych modułów ML Kit.")
+          PY
+          flutter pub get
+
+      - name: Kontrola źródeł
+        run: |
+          grep -q "class PatrolPage" lib/main.dart
+          grep -q "nfc_manager" pubspec.yaml
+          grep -q "android.permission.NFC" android/app/src/main/AndroidManifest.xml
+          grep -q "android.intent.category.HOME" android/app/src/main/AndroidManifest.xml
+          grep -q "class TelefonDock" lib/main.dart
+          cat android/app/src/main/AndroidManifest.xml
+
+      - name: Zbuduj APK (obejście błędu Android Lint)
+        shell: bash
+        run: |
+          cd android
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:assembleRelease -x :image_picker_android:lintVitalAnalyzeRelease
+          cd ..
+          test -f build/app/outputs/flutter-apk/app-release.apk
+          cp build/app/outputs/flutter-apk/app-release.apk RengerNFCpatrol-2.0.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RengerNFCpatrol-2.0-APK
+          path: RengerNFCpatrol-2.0.apk
+          if-no-files-found: error
+          retention-days: 30

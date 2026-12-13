@@ -1,0 +1,26 @@
+name: renger_nfcpatrol
+description: RengerNFCpatrol – patrole NFC, zgłoszenia, raporty i pojazdy synchronizowane z RENGER MANAGER przez Supabase i Gmail.
+publish_to: 'none'
+version: 3.1.0+5
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  image_picker: ^1.1.2
+  mailer: ^6.1.2
+  shared_preferences: ^2.3.2
+  # CD-KEY is stored in Android secure storage.
+  flutter_secure_storage: ^9.2.4
+  supabase_flutter: ^2.8.4
+  file_picker: ^10.3.10
+  nfc_manager: ^4.2.1
+  google_mlkit_text_recognition: '>=0.13.0 <1.0.0'
+  # Pasek telefonu (launcher): otwieranie Telefonu, SMS, Aparatu, Ustawień i stan internetu.
+  android_intent_plus: '>=5.0.2 <6.0.0'
+  connectivity_plus: ^6.1.0
+
+flutter:
+  uses-material-design: true
