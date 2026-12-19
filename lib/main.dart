@@ -307,7 +307,7 @@ Future<WynikAwizacji> sprawdzAwizacje(Cfg cfg, String rejestracja) async {
         .contains('tablice', [r])
         .lte('wazna_od', dzis)
         .gte('wazna_do', dzis)
-        .neq('status', 'odrzucona')
+        .inFilter('status',['oczekuje','zatwierdzona','na terenie','oczekująca','oczekujaca','in','pending','approved'])
         .limit(1)
         .timeout(const Duration(seconds: 20));
     final lista = List<Map<String, dynamic>>.from(rows);
@@ -449,6 +449,7 @@ class _StartState extends State<Start> {
       ZgloszeniePage(cfg: c),
       FotoPage(cfg: c),
       RaportPage(cfg: c),
+      GateInbox(key:ValueKey(c.supabaseEmail),cfg:c),
     ];
     // Aplikacja działa jako ekran główny telefonu: przycisk Wstecz nie zamyka jej, tylko wraca na Start.
     return PopScope(
@@ -472,6 +473,7 @@ class _StartState extends State<Start> {
             NavigationDestination(icon: Icon(Icons.warning_amber), label: 'Zdarzenia'),
             NavigationDestination(icon: Icon(Icons.directions_car), label: 'Pojazdy'),
             NavigationDestination(icon: Icon(Icons.bar_chart), label: 'Raporty'),
+            NavigationDestination(icon: Icon(Icons.mail_outline), label: 'Awizacje'),
           ],
         )),
         const SafeArea(top: false, child: TelefonDock()),
@@ -729,16 +731,16 @@ class _FotoPageState extends State<FotoPage> {
     return x?.path;
   }
 
-  /// Jeden przycisk: aparat PRZÓD -> aparat TYŁ -> odczyt numeru -> automatyczna wysyłka (bez wpisywania).
+  /// Jeden przycisk: aparat PRZÓD -> aparat TYŁ -> odczyt numeru -> decyzja ochrony.
   Future<void> _seria() async {
-    if (!widget.cfg.gotowe) return _info('Najpierw uzupełnij Ustawienia (zębatka u góry).', blad: true);
+    if(widget.cfg.supabaseEmail.isEmpty)return _info('Skonfiguruj konto urządzenia',blad:true);
     try {
       _info('Zdjęcie 1/2: PRZÓD pojazdu');
       final p = await _cykaj();
       if (p == null || !mounted) return;
       _info('Zdjęcie 2/2: TYŁ pojazdu');
       final t = await _cykaj();
-      if (t == null || !mounted) return;
+      if (t == null || !mounted) {await File(p).delete();if(t!=null)await File(t).delete();return;}
       setState(() {
         przod = p;
         tyl = t;
@@ -758,44 +760,55 @@ class _FotoPageState extends State<FotoPage> {
     }
   }
 
-  Future<void> _wyslij() async {
-    if (przod == null || tyl == null) return;
-    final r = odczytPrzod ?? odczytTyl ?? 'NIEODCZYTANY';
-    setState(() => wysylam = true);
-    final t = DateTime.now();
-    final id = noweId();
-    final dane = {
-      'typ': 'foto', 'id': id, 'rejestracja': r, 'opis': '', 'czas': czas(t), 'nazwa': widget.cfg.nazwa,
-      'zdjecia': ['przód', 'tył'], 'odczyt_auto': r != 'NIEODCZYTANY', 'odczyt_przod': odczytPrzod ?? '', 'odczyt_tyl': odczytTyl ?? '',
-    };
-    final wynik = await sprawdzAwizacje(widget.cfg, r);
-    dane['awizacja'] = wynik.status;
-    String? syncError;
-    try {
-      await wyslijZdjeciaDoSupabase(cfg: widget.cfg, recordId: id, rejestracja: r, observedAt: t, paths: [przod!, tyl!], captions: ['przod', 'tyl'], status: wynik.status, awizacja: wynik.awizacja);
-    } catch (e) { syncError = e.toString(); }
-    final mailError = syncError == null ? await wyslij(widget.cfg, '[RENGER-FOTO] $r – zdjęcia ${dzienTxt(t)}',
-        'Zdjęcia pojazdu $r (przód i tył)\\n${dzienTxt(t)} ${two(t.hour)}:${two(t.minute)}\\n${opisAwizacji(wynik)}', dane, [przod!, tyl!], r,
-        etykiety: ['przód', 'tył']) : null;
-    if (!mounted) return;
-    setState(() => wysylam = false);
-    if (syncError == null) {
-      setState(() {
-        ostId = id;
-        ostRej = r;
-        ostPrzod = przod;
-        ostTyl = tyl;
-        ostCzas = t;
-        ostWynik = wynik;
-        przod = tyl = odczytPrzod = odczytTyl = null;
-      });
-      if (wynik.sprawdzono && !wynik.ma) _info('BRAK AWIZACJI dla $r – zatrzymaj pojazd.', blad: true);
-      _info(mailError == null
-          ? (r == 'NIEODCZYTANY' ? 'Zapisano w Managerze. Numeru nie odczytano – możesz go poprawić poniżej.' : 'Zapisano w Managerze: $r')
-          : 'Zapisano w Managerze; dodatkowy e-mail nie wysłany: $mailError');
-    } else {
-      _info('Nie zapisano zdjęć w Managerze: $syncError', blad: true);
+  Future<void> _dropPictures() async {
+    final files=[przod,tyl];
+    if(mounted) setState((){przod=tyl=odczytPrzod=odczytTyl=null;});
+    for(final path in files) {
+      if(path!=null) {try {await File(path).delete();} catch(_){if(mounted)_info('Nie udało się usunąć pliku z pamięci podręcznej.',blad:true);}}
     }
+  }
+
+  Future<void> _wyslij() async {
+    if(wysylam || przod==null || tyl==null)return;
+    setState(()=>wysylam=true);
+    var nr=odczytPrzod??odczytTyl??'';
+    try {
+      while(mounted){
+        final r=normTablica(nr);
+        final wynik=await sprawdzAwizacje(widget.cfg,r);
+        if(!mounted)return;
+        if(wynik.sprawdzono&&!wynik.ma) gateAlarm();
+        final choice=await showDialog<String>(context:context,barrierDismissible:false,builder:(ctx)=>AlertDialog(
+          title:Text(r.isEmpty?'Wpisz tablicę':r),
+          content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+            Row(children:[_mini(przod!,'Przód'),_mini(tyl!,'Tył')]),
+            if(odczytPrzod!=odczytTyl)Text('Sprawdź odczyty: ${odczytPrzod??"—"} / ${odczytTyl??"—"}'),
+            AwizacjaKarta(wynik),
+            TextFormField(initialValue:r,onChanged:(v)=>nr=v,textCapitalization:TextCapitalization.characters,decoration:const InputDecoration(labelText:'Numer rejestracyjny')),
+            const Text('Zdjęcia są na telefonie. Wybierz, co przesłać do Managera.'),
+          ])),
+          actions:[
+            TextButton(onPressed:()=>Navigator.pop(ctx,'retry'),child:const Text('Sprawdź ponownie')),
+            if(r.length>=3)TextButton(onPressed:()=>Navigator.pop(ctx,'text'),child:const Text('Powiadom bez zdjęć')),
+            if(r.length>=3)FilledButton(onPressed:()=>Navigator.pop(ctx,'photo'),child:const Text('Wyślij oba zdjęcia do Managera')),
+            TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Anuluj i usuń zdjęcia')),
+          ]));
+        if(!mounted)return;
+        if(choice==null){await _dropPictures();return;}
+        if(choice=='retry'||normTablica(nr)!=r)continue;
+        final photo=choice=='photo';
+        final t=DateTime.now(), id=noweId();
+        await wyslijZdjeciaDoSupabase(cfg:widget.cfg,recordId:id,rejestracja:r,observedAt:t,
+          paths:photo?[przod!,tyl!]:<String>[],captions:photo?['przod','tyl']:<String>[],status:wynik.status,awizacja:wynik.awizacja);
+        if(!mounted)return;
+        if(photo){
+          setState((){ostId=id;ostRej=r;ostPrzod=przod;ostTyl=tyl;ostCzas=t;ostWynik=wynik;przod=tyl=odczytPrzod=odczytTyl=null;});
+        }else{await _dropPictures();}
+        if(mounted)_info(photo?'Przesłano zdjęcia do Managera':'Przesłano informację bez zdjęć');
+        return;
+      }
+    }catch(e){if(mounted)_info('Błąd zapisu. Sprawdź stan w Managerze przed ponowieniem.',blad:true);}
+    finally{if(mounted)setState(()=>wysylam=false);}
   }
 
   /// Poprawka numeru PO wysłaniu – Manager zmienia numer i nazwy plików.
@@ -819,17 +832,15 @@ class _FotoPageState extends State<FotoPage> {
     final r = (nowy ?? '').replaceAll(RegExp(r'\s+'), '').toUpperCase();
     if (r.length < 3 || r == ostRej || ostId == null) return;
     setState(() => wysylam = true);
-    final dane = {'typ': 'korekta', 'id': noweId(), 'ref': ostId, 'rejestracja': r, 'stary': ostRej, 'czas': czas(DateTime.now()), 'nazwa': widget.cfg.nazwa};
-    final err = await wyslij(widget.cfg, '[RENGER-FOTO] POPRAWKA $ostRej → $r', 'Poprawka numeru: $ostRej → $r', dane, [], r);
-    if (!mounted) return;
-    setState(() => wysylam = false);
-    final w = await sprawdzAwizacje(widget.cfg, r);
-    try {
-      await Supabase.instance.client.from('renger_vehicles').update({'registration': r, 'status': w.status}).eq('id', ostId!);
-    } catch (_) {}
-    if (!mounted) return;
-    setState(() => ostWynik = w);
+    final w = await sprawdzAwizacje(widget.cfg,r);
+    if(w.sprawdzono&&!w.ma)gateAlarm();
+    String? err;
+    try{await Supabase.instance.client.from('renger_vehicles').update({'registration':r,'status':w.status,'payload':{'photo_captions':['przod','tyl'],'awizacja':w.awizacja}}).eq('id',ostId!).select('id').single();}
+    catch(_){err='Nie zapisano poprawki';}
+    if(!mounted)return;
+    setState((){wysylam=false;});
     if (err == null) {
+      ostWynik=w;
       setState(() => ostRej = r);
       _info('Poprawka wysłana: $r');
     } else {
@@ -842,6 +853,7 @@ class _FotoPageState extends State<FotoPage> {
     if (r.length < 3) return _info('Wpisz numer rejestracyjny.', blad: true);
     setState(() => sprawdzam = true);
     final w = await sprawdzAwizacje(widget.cfg, r);
+    if(w.sprawdzono&&!w.ma)gateAlarm();
     if (!mounted) return;
     setState(() {
       sprawdzam = false;
@@ -887,19 +899,19 @@ class _FotoPageState extends State<FotoPage> {
           height: 110,
           child: FilledButton(
               style: FilledButton.styleFrom(backgroundColor: kGreen, foregroundColor: const Color(0xFF00150C), elevation: 8, shadowColor: kGreen, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16))),
-              onPressed: wysylam || czytam ? null : _seria,
+              onPressed: wysylam || czytam || przod!=null ? null : _seria,
               child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
                 if (wysylam || czytam)
                   const SizedBox(width: 30, height: 30, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 3))
                 else
                   const Icon(Icons.photo_camera, size: 40),
                 const SizedBox(height: 6),
-                Text(wysylam ? 'Wysyłanie…' : czytam ? 'Odczytuję numer…' : 'ZRÓB ZDJĘCIA  (przód → tył)',
+                Text(wysylam ? 'Kontrola…' : czytam ? 'Odczytuję numer…' : 'ZRÓB ZDJĘCIA  (przód → tył)',
                     style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
               ]))),
       const Padding(
           padding: EdgeInsets.only(top: 6),
-          child: Text('Aparat otworzy się 2 razy: PRZÓD, potem TYŁ. Numer odczyta się sam, a zdjęcia wyślą się automatycznie.',
+          child: Text('Aparat otworzy się 2 razy: PRZÓD, potem TYŁ. Po odczycie tablicy zdecydujesz o wysyłce.',
               style: TextStyle(fontSize: 12, color: const Color(0xFFB7CBC4)))),
       const SizedBox(height: 18),
       const Text('Sprawdź awizację bez zdjęć', style: TextStyle(fontWeight: FontWeight.w800, color: kGreen)),
@@ -926,7 +938,7 @@ class _FotoPageState extends State<FotoPage> {
         const SizedBox(height: 6),
         Row(children: [_mini(przod!, 'PRZÓD'), const SizedBox(width: 8), _mini(tyl!, 'TYŁ')]),
         const SizedBox(height: 8),
-        SizedBox(height: 50, child: FilledButton.icon(style: FilledButton.styleFrom(backgroundColor: kOrange), onPressed: _wyslij, icon: const Icon(Icons.refresh), label: const Text('Wyślij ponownie'))),
+        SizedBox(height: 50, child: FilledButton.icon(style: FilledButton.styleFrom(backgroundColor: kOrange), onPressed: _wyslij, icon: const Icon(Icons.refresh), label: const Text('Sprawdź i wybierz wysyłkę'))),
       ],
       if (ostId != null) ...[
         const SizedBox(height: 18),
@@ -1700,4 +1712,74 @@ class _PatrolPageState extends State<PatrolPage> with WidgetsBindingObserver {
       OutlinedButton.icon(onPressed: _komendant, icon: const Icon(Icons.admin_panel_settings, color: kRed), label: const Text('Administrator – punkty kontrolne i PIN')),
     ]);
   }
+}
+
+void gateAlarm(){
+  SystemSound.play(SystemSoundType.click);
+  HapticFeedback.heavyImpact();
+  Future.delayed(const Duration(milliseconds:260),(){SystemSound.play(SystemSoundType.click);HapticFeedback.vibrate();});
+}
+
+class GateInbox extends StatefulWidget {
+  final Cfg cfg;
+  const GateInbox({super.key,required this.cfg});
+  @override State<GateInbox> createState()=>_GateInboxState();
+}
+class _GateInboxState extends State<GateInbox>{
+  Timer? timer;
+  List<Map<String,dynamic>> rows=[];
+  Set<String>? known;
+  String info='Łączenie…';
+  bool busy=false,sound=true;
+  @override void initState(){
+    super.initState();
+    timer=Timer.periodic(const Duration(seconds:15),(_)=>refresh());
+    refresh();
+  }
+  @override void dispose(){timer?.cancel();super.dispose();}
+  Future<void> refresh() async{
+    if(busy||!mounted||WidgetsBinding.instance.lifecycleState==AppLifecycleState.paused)return;
+    busy=true;
+    try{
+      if(widget.cfg.supabaseEmail.isEmpty)throw Exception();
+      await zalogujUrzadzenie(widget.cfg);
+      final now=DateTime.now();
+      final date=now.toIso8601String().substring(0,10);
+      final result=await Supabase.instance.client.from('renger_awizacje').select('id,nr,osoby,firma,tablice,status,temat,zrodlo,wazna_od,wazna_do').lte('wazna_od',date).gte('wazna_do',date).order('created_at',ascending:false).limit(300).timeout(const Duration(seconds:12));
+      if(!mounted)return;
+      final data=List<Map<String,dynamic>>.from(result);
+      final ids=data.map((a)=>a['id'].toString()).toSet();
+      if(known!=null&&ids.difference(known!).isNotEmpty){
+        if(sound)gateAlarm();
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Nowa awizacja • otwórz zakładkę Awizacje')));
+      }
+      known=ids;
+      setState((){rows=data;info='Renger Manager • ${two(now.hour)}:${two(now.minute)} • co 15 s';});
+    }catch(_){if(mounted)setState((){info='Brak synchronizacji. Sprawdź konto i sieć.';rows=[];});}
+    finally{busy=false;}
+  }
+  Future<void> change(Map<String,dynamic> a,String next)async{
+    final yes=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:Text('Potwierdź: $next'),content:Text('${a["osoby"]} • ${a["tablice"]}'),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Wróć')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Potwierdź'))]));
+    if(yes!=true||!mounted)return;
+    try{
+      await Supabase.instance.client.rpc('renger_gate_change',params:{'aid':a['id'],'previous':a['status'],'next_state':next});
+    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Nie zmieniono statusu. Sprawdź dostęp i bieżący stan.')));}
+    await refresh();
+  }
+  @override Widget build(BuildContext context)=>ListView(padding:const EdgeInsets.all(14),children:[
+    ListTile(title:const Text('Awizacje na dziś'),subtitle:Text(info),trailing:IconButton(onPressed:refresh,icon:const Icon(Icons.sync))),
+    SwitchListTile(title:const Text('Sygnał nowej awizacji'),value:sound,onChanged:(v)=>setState(()=>sound=v)),
+    for(final a in rows)Card(child:Padding(padding:const EdgeInsets.all(14),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+      Text((a['tablice'] as List).join(' • '),style:const TextStyle(color:kGreen,fontSize:21,fontWeight:FontWeight.bold)),
+      Text('${a["osoby"]??""} • ${a["firma"]??""}'),
+      Text('${a["temat"]??""} • ${a["status"]}'),
+      Text('${a["zrodlo"]??""}'),
+      Wrap(children:[
+        if(['oczekuje','zatwierdzona'].contains(a['status']))...[
+          FilledButton(onPressed:()=>change(a,'na terenie'),child:const Text('Potwierdź wjazd')),
+          TextButton(onPressed:()=>change(a,'odrzucona'),child:const Text('Odrzuć'))],
+        if(a['status']=='na terenie')FilledButton(onPressed:()=>change(a,'wyjazd'),child:const Text('Potwierdź wyjazd'))
+      ])
+    ])))
+  ]);
 }
