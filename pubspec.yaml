@@ -1,7 +1,7 @@
 name: renger_nfcpatrol
 description: RengerNFCpatrol – patrole NFC, zgłoszenia, raporty i pojazdy synchronizowane z RENGER MANAGER przez Supabase i Gmail.
 publish_to: 'none'
-version: 3.1.0+5
+version: 3.2.0+6
 
 environment:
   sdk: '>=3.3.0 <4.0.0'

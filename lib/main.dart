@@ -280,8 +280,90 @@ Future<void> zapiszPatrolDoSupabase({required Cfg cfg, required Map<String, dyna
   }, onConflict: 'id');
 }
 
- // ---------------- synchronizacja zdjęć z Supabase ----------------
-Future<void> wyslijZdjeciaDoSupabase({required Cfg cfg, required String recordId, required String rejestracja, required DateTime observedAt, required List<String> paths, required List<String> captions}) async {
+ // ---------------- awizacje z programu Renger Ochrona Patrol: czy pojazd ma awizację ----------------
+String normTablica(String s) => s.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+
+class WynikAwizacji {
+  final bool sprawdzono, ma;
+  final Map<String, dynamic>? awizacja;
+  final String? blad;
+  const WynikAwizacji({required this.sprawdzono, required this.ma, this.awizacja, this.blad});
+  /// Status zapisywany w Managerze (zakładka Samochody).
+  String get status => !sprawdzono ? 'recorded' : (ma ? 'awizacja OK' : 'BRAK AWIZACJI');
+}
+
+Future<WynikAwizacji> sprawdzAwizacje(Cfg cfg, String rejestracja) async {
+  final r = normTablica(rejestracja);
+  if (r.length < 3 || r == 'NIEODCZYTANY') {
+    return const WynikAwizacji(sprawdzono: false, ma: false, blad: 'brak numeru do sprawdzenia');
+  }
+  try {
+    await zalogujUrzadzenie(cfg);
+    final t = DateTime.now();
+    final dzis = '${t.year}-${two(t.month)}-${two(t.day)}';
+    final rows = await Supabase.instance.client
+        .from('renger_awizacje')
+        .select('id,nr,typ,temat,osoby,firma,telefon,karty,tablice,wazna_od,wazna_do,status,ladunek')
+        .contains('tablice', [r])
+        .lte('wazna_od', dzis)
+        .gte('wazna_do', dzis)
+        .neq('status', 'odrzucona')
+        .limit(1)
+        .timeout(const Duration(seconds: 20));
+    final lista = List<Map<String, dynamic>>.from(rows);
+    return WynikAwizacji(sprawdzono: true, ma: lista.isNotEmpty, awizacja: lista.isEmpty ? null : lista.first);
+  } on SocketException {
+    return const WynikAwizacji(sprawdzono: false, ma: false, blad: 'brak internetu');
+  } catch (e) {
+    return WynikAwizacji(sprawdzono: false, ma: false, blad: '$e');
+  }
+}
+
+String opisAwizacji(WynikAwizacji w) {
+  if (!w.sprawdzono) return 'Awizacja: nie sprawdzono (${w.blad ?? 'błąd'})';
+  final a = w.awizacja;
+  if (a == null) return 'Awizacja: BRAK AWIZACJI';
+  return 'Awizacja: MA AWIZACJĘ ${a['nr'] ?? ''} – ${a['osoby'] ?? ''} ${a['firma'] ?? ''}'.trim();
+}
+
+class AwizacjaKarta extends StatelessWidget {
+  final WynikAwizacji w;
+  const AwizacjaKarta(this.w, {super.key});
+  @override
+  Widget build(BuildContext context) {
+    if (!w.sprawdzono) {
+      return Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(color: const Color(0xFF332600), borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.amber)),
+        child: Text('Nie sprawdzono awizacji: ${w.blad ?? 'błąd'}', style: const TextStyle(color: Colors.amber, fontWeight: FontWeight.w700)),
+      );
+    }
+    final a = w.awizacja;
+    final kolor = w.ma ? kGreen : kRed;
+    String pole(String k) => '${a?[k] ?? ''}'.trim();
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(color: w.ma ? const Color(0xFF07291A) : const Color(0xFF2A0610), borderRadius: BorderRadius.circular(14), border: Border.all(color: kolor, width: 2)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(w.ma ? '✓ MA AWIZACJĘ' : '✗ BRAK AWIZACJI', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: kolor)),
+        const SizedBox(height: 6),
+        if (a == null)
+          const Text('Pojazd nie jest awizowany na dziś. Zatrzymaj go i powiadom ochronę na bramie.', style: TextStyle(color: Colors.white))
+        else ...[
+          Text(pole('osoby'), style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white)),
+          Text([pole('firma'), pole('typ'), pole('nr')].where((x) => x.isNotEmpty).join(' · '), style: const TextStyle(color: Color(0xFFB7CBC4))),
+          if (pole('karty').isNotEmpty) Text('Karta: ${pole('karty')}', style: const TextStyle(color: kGreen, fontWeight: FontWeight.w800)),
+          if (pole('ladunek').isNotEmpty) Text('Ładunek: ${pole('ladunek')}', style: const TextStyle(color: Colors.white)),
+          if (pole('telefon').isNotEmpty) Text('Telefon: ${pole('telefon')}', style: const TextStyle(color: Colors.white)),
+          Text('Ważna: ${pole('wazna_od')} – ${pole('wazna_do')}', style: const TextStyle(color: Color(0xFFB7CBC4))),
+        ],
+      ]),
+    );
+  }
+}
+
+// ---------------- synchronizacja zdjęć z Supabase ----------------
+Future<void> wyslijZdjeciaDoSupabase({required Cfg cfg, required String recordId, required String rejestracja, required DateTime observedAt, required List<String> paths, required List<String> captions, String status = 'recorded', Map<String, dynamic>? awizacja}) async {
   final client = Supabase.instance.client;
   final user = await zalogujUrzadzenie(cfg);
   String? firstStoragePath;
@@ -306,10 +388,10 @@ Future<void> wyslijZdjeciaDoSupabase({required Cfg cfg, required String recordId
   }
   await client.from('renger_vehicles').upsert({
     'id': recordId, 'user_id': user.id, 'registration': rejestracja,
-    'employee': cfg.nazwa, 'location': cfg.nazwa, 'status': 'recorded',
+    'employee': cfg.nazwa, 'location': cfg.nazwa, 'status': status,
     'photo_path': firstStoragePath,
     'observed_at': observedAt.toUtc().toIso8601String(),
-    'payload': {'photo_captions': captions},
+    'payload': {'photo_captions': captions, if (awizacja != null) 'awizacja': awizacja},
   }, onConflict: 'id');
 }
 
@@ -637,6 +719,9 @@ class _FotoPageState extends State<FotoPage> {
   bool wysylam = false, czytam = false;
   // ostatnio wysłane – tu można poprawić numer PO wysłaniu
   String? ostId, ostRej, ostPrzod, ostTyl;
+  WynikAwizacji? ostWynik, recznyWynik;
+  final recznyNr = TextEditingController();
+  bool sprawdzam = false;
   DateTime? ostCzas;
 
   Future<String?> _cykaj() async {
@@ -683,12 +768,14 @@ class _FotoPageState extends State<FotoPage> {
       'typ': 'foto', 'id': id, 'rejestracja': r, 'opis': '', 'czas': czas(t), 'nazwa': widget.cfg.nazwa,
       'zdjecia': ['przód', 'tył'], 'odczyt_auto': r != 'NIEODCZYTANY', 'odczyt_przod': odczytPrzod ?? '', 'odczyt_tyl': odczytTyl ?? '',
     };
+    final wynik = await sprawdzAwizacje(widget.cfg, r);
+    dane['awizacja'] = wynik.status;
     String? syncError;
     try {
-      await wyslijZdjeciaDoSupabase(cfg: widget.cfg, recordId: id, rejestracja: r, observedAt: t, paths: [przod!, tyl!], captions: ['przod', 'tyl']);
+      await wyslijZdjeciaDoSupabase(cfg: widget.cfg, recordId: id, rejestracja: r, observedAt: t, paths: [przod!, tyl!], captions: ['przod', 'tyl'], status: wynik.status, awizacja: wynik.awizacja);
     } catch (e) { syncError = e.toString(); }
     final mailError = syncError == null ? await wyslij(widget.cfg, '[RENGER-FOTO] $r – zdjęcia ${dzienTxt(t)}',
-        'Zdjęcia pojazdu $r (przód i tył)\\n${dzienTxt(t)} ${two(t.hour)}:${two(t.minute)}', dane, [przod!, tyl!], r,
+        'Zdjęcia pojazdu $r (przód i tył)\\n${dzienTxt(t)} ${two(t.hour)}:${two(t.minute)}\\n${opisAwizacji(wynik)}', dane, [przod!, tyl!], r,
         etykiety: ['przód', 'tył']) : null;
     if (!mounted) return;
     setState(() => wysylam = false);
@@ -699,8 +786,10 @@ class _FotoPageState extends State<FotoPage> {
         ostPrzod = przod;
         ostTyl = tyl;
         ostCzas = t;
+        ostWynik = wynik;
         przod = tyl = odczytPrzod = odczytTyl = null;
       });
+      if (wynik.sprawdzono && !wynik.ma) _info('BRAK AWIZACJI dla $r – zatrzymaj pojazd.', blad: true);
       _info(mailError == null
           ? (r == 'NIEODCZYTANY' ? 'Zapisano w Managerze. Numeru nie odczytano – możesz go poprawić poniżej.' : 'Zapisano w Managerze: $r')
           : 'Zapisano w Managerze; dodatkowy e-mail nie wysłany: $mailError');
@@ -734,12 +823,36 @@ class _FotoPageState extends State<FotoPage> {
     final err = await wyslij(widget.cfg, '[RENGER-FOTO] POPRAWKA $ostRej → $r', 'Poprawka numeru: $ostRej → $r', dane, [], r);
     if (!mounted) return;
     setState(() => wysylam = false);
+    final w = await sprawdzAwizacje(widget.cfg, r);
+    try {
+      await Supabase.instance.client.from('renger_vehicles').update({'registration': r, 'status': w.status}).eq('id', ostId!);
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => ostWynik = w);
     if (err == null) {
       setState(() => ostRej = r);
       _info('Poprawka wysłana: $r');
     } else {
       _info(err, blad: true);
     }
+  }
+
+  Future<void> _sprawdzRecznie() async {
+    final r = normTablica(recznyNr.text);
+    if (r.length < 3) return _info('Wpisz numer rejestracyjny.', blad: true);
+    setState(() => sprawdzam = true);
+    final w = await sprawdzAwizacje(widget.cfg, r);
+    if (!mounted) return;
+    setState(() {
+      sprawdzam = false;
+      recznyWynik = w;
+    });
+  }
+
+  @override
+  void dispose() {
+    recznyNr.dispose();
+    super.dispose();
   }
 
   void _info(String t, {bool blad = false}) {
@@ -788,6 +901,25 @@ class _FotoPageState extends State<FotoPage> {
           padding: EdgeInsets.only(top: 6),
           child: Text('Aparat otworzy się 2 razy: PRZÓD, potem TYŁ. Numer odczyta się sam, a zdjęcia wyślą się automatycznie.',
               style: TextStyle(fontSize: 12, color: const Color(0xFFB7CBC4)))),
+      const SizedBox(height: 18),
+      const Text('Sprawdź awizację bez zdjęć', style: TextStyle(fontWeight: FontWeight.w800, color: kGreen)),
+      const SizedBox(height: 6),
+      Row(children: [
+        Expanded(
+            child: TextField(
+                controller: recznyNr,
+                textCapitalization: TextCapitalization.characters,
+                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                decoration: const InputDecoration(labelText: 'Numer rejestracyjny'),
+                onSubmitted: (_) => _sprawdzRecznie())),
+        const SizedBox(width: 8),
+        SizedBox(
+            height: 56,
+            child: FilledButton(
+                onPressed: sprawdzam ? null : _sprawdzRecznie,
+                child: sprawdzam ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 3)) : const Text('Sprawdź'))),
+      ]),
+      if (recznyWynik != null) ...[const SizedBox(height: 10), AwizacjaKarta(recznyWynik!)],
       if (przod != null && tyl != null && !wysylam && !czytam) ...[
         const SizedBox(height: 16),
         const Text('Nie wysłano – czeka na ponowienie', style: TextStyle(fontWeight: FontWeight.w800, color: kGreen)),
@@ -809,6 +941,7 @@ class _FotoPageState extends State<FotoPage> {
               ]),
               const SizedBox(height: 6),
               Text(ostRej ?? '', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, letterSpacing: 1, color: ostRej == 'NIEODCZYTANY' ? kRed : const Color(0xFF00150C))),
+              if (ostWynik != null) ...[const SizedBox(height: 8), AwizacjaKarta(ostWynik!)],
               const SizedBox(height: 8),
               Row(children: [_mini(ostPrzod!, 'PRZÓD'), const SizedBox(width: 8), _mini(ostTyl!, 'TYŁ')]),
               const SizedBox(height: 8),
